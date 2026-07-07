@@ -1,0 +1,8 @@
+# Pinned deliberately — a2a-sdk and mcp are young, fast-moving SDKs (seam #12).
+# Refresh the pins after the first successful install/test.
+mcp==1.28.1
+google-genai==2.10.0    # Gemini actor (cheap flash-lite for dev)
+python-dotenv==1.2.2     # load GEMINI_API_KEY from a .env file
+
+# dev / test
+pytest==9.1.1

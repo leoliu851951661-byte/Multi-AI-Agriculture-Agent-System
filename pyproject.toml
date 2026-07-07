@@ -1,0 +1,13 @@
+[tool.pytest.ini_options]
+# mcp_servers/ holds standalone modules (local_farm_sensors, external_services,
+# _log) imported directly by the tests. Put it on the path for collection so we
+# don't rely on the sys.path hack, and so `pytest` works from the repo root.
+pythonpath = [".", "mcp_servers"]
+testpaths = ["tests"]
+
+[tool.pyright]
+# Same path, for the editor's language server (Pylance/Pyright) so imports like
+# `import external_services` resolve in the editor, not just at runtime.
+extraPaths = [".", "mcp_servers"]
+venvPath = "."
+venv = ".venv"

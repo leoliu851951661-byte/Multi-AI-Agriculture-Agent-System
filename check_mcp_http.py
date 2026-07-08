@@ -82,34 +82,25 @@ def _preflight_ok() -> bool:
     return True
 
 
-class _EchoingAgent(BaseAgent):
-    """BaseAgent that narrates each step live, so a slow LLM never looks hung."""
+def _narration_hooks():
+    """Live step narration via the engine's observer hooks (no loop duplication)."""
+    from agents.engine import EndTurn, SendMessage, ToolCall
 
-    async def run(self, incoming: str) -> str:
-        self.on_message_observed(incoming)
-        self.memory.add_user(incoming)
-        for step in range(1, self.max_steps + 1):
-            t0 = time.monotonic()
-            print(f"  [step {step}/{self.max_steps}] asking Gemini ...", flush=True)
-            decision = await self.actor.decide(
-                self.system_prompt(), self.memory.turns(), self.tools.list_specs(),
-            )
-            took = time.monotonic() - t0
-            from agents.engine import ToolCall  # local import keeps top clean
-            if isinstance(decision, ToolCall):
-                print(f"  [step {step}] -> tool {decision.name}({decision.args})  [{took:.1f}s]",
-                      flush=True)
-                self.memory.add_tool_call(decision.name, decision.args, decision.provider_raw)
-                try:
-                    result = await self.tools.call(decision.name, decision.args)
-                except Exception as exc:
-                    result = {"error": str(exc)}
-                self.memory.add_tool_result(decision.name, result)
-                continue
-            print(f"  [step {step}] -> final answer  [{took:.1f}s]", flush=True)
-            self.memory.add_assistant(decision.text)
-            return decision.text
-        return "(max steps reached without a final answer)"
+    def on_start(step: int) -> None:
+        print(f"  [step {step}] asking the model ...", flush=True)
+
+    def on_end(step: int, decision, elapsed: float) -> None:
+        if isinstance(decision, ToolCall):
+            what = f"tool {decision.name}({decision.args})"
+        elif isinstance(decision, SendMessage):
+            what = f"SEND to '{decision.to}' (ends turn)"
+        elif isinstance(decision, EndTurn):
+            what = "end_turn (explicit stop)"
+        else:
+            what = "thought (self-talk, continues)"
+        print(f"  [step {step}] -> {what}  [{elapsed:.1f}s]", flush=True)
+
+    return on_start, on_end
 
 
 async def main() -> None:
@@ -132,9 +123,15 @@ async def main() -> None:
             # Surface the SDK's INFO-level retry messages so waiting is visible.
             logging.basicConfig(level=logging.WARNING, format="  %(name)s: %(message)s")
             logging.getLogger("google_genai").setLevel(logging.INFO)
-            agent = _EchoingAgent(role=CROP_ROLE, actor=actor, tools=tools)
+            from agents.trace import AgentTrace
+            on_start, on_end = _narration_hooks()
+            agent = BaseAgent(role=CROP_ROLE, actor=actor, tools=tools,
+                              trace=AgentTrace(CROP_ROLE.name),
+                              on_step_start=on_start, on_step_end=on_end)
+            print(f"  (logging to logs/agent_{CROP_ROLE.name}.conversation.jsonl"
+                  f" + .memory.jsonl)")
             answer = await agent.run(TASK)
-            calls = [m["name"] for m in agent.memory.turns() if m.get("role") == "tool_call"]
+            calls = [m["name"] for m in agent.memory.turns() if m.get("kind") == "tool_call"]
             print("  MCP tool calls the agent made:", calls or "(none)")
             print("\n  Answer:\n" + answer)
 

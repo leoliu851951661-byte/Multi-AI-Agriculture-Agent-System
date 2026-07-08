@@ -3,6 +3,8 @@
 mcp==1.28.1
 google-genai==2.10.0    # Gemini actor (cheap flash-lite for dev)
 python-dotenv==1.2.2     # load GEMINI_API_KEY from a .env file
+a2a-sdk[http-server]==1.1.0  # A2A protocol (agent<->agent); protobuf types, JSON-RPC over Starlette
+uvicorn==0.50.2          # ASGI server to host each agent's A2A endpoint
 
 # dev / test
 pytest==9.1.1

@@ -1,110 +1,147 @@
 # Program Summary — Agriculture Multi-Agent (as built)
 
 An as-built reference for the current code: what the program does, how it fits
-together, and a function-by-function reference. For the research *design* goals
-(reproducing Peigné's "security tax"), see the external `ARCHITECTURE.md`.
+together, and where each function is documented. For the research *design* goals
+(reproducing Peigné's "security tax"), see the external `ARCHITECTURE.md`; for
+the agent package's authoritative function document see `agents/DESIGN.md`.
 
 ---
 
 ## 1. What it is right now
 
-A **single agriculture agent** ("Crop agent") that:
+A working **multi-agent system** over real protocols:
 
-1. receives a farmer report (e.g. "tomato leaves have yellow spots, humidity 88%"),
-2. calls **simulated MCP tools** (soil/climate/crop sensors, weather forecast,
-   literature) to gather evidence — over a **real MCP protocol on HTTP ports**,
-3. reasons with a **real LLM (Google Gemini)** and returns a diagnosis.
+```
+farmer ──ask──► manager ──delegate──► crop ──findings──► manager ──answer──► farmer
+```
 
-This is the v1 milestone: the *engine + tools + one role + real LLM + real
-transport*. The multi-agent (A2A) layer, the attack/defense experiment, and the
-other roles are **not built yet** (see §8).
+1. The **farmer** (the human's endpoint — plain code, NO LLM) sends a request to
+   the manager over **real A2A** (official `a2a-sdk` 1.1.0, JSON-RPC servers on
+   ports).
+2. The **manager** (LLM, no sensors) delegates to the **crop** specialist by
+   A2A message.
+3. **Crop** (LLM) investigates over **real MCP** (streamable-HTTP tool servers),
+   then sends its findings back to the manager.
+4. The manager integrates and delivers the final answer to the farmer.
+
+The full loop is live-verified (~12 s end to end on gpt-4o-mini).
 
 Key properties:
 - **Tools are simulated** — canned, deterministic data; no real hardware/APIs.
-- **MCP runs over HTTP** — servers are separate processes on ports; the agent is
-  a network client. (`127.0.0.1` locally; the same code would reach a remote host.)
-- **LLM is swappable** — the agent is duck-typed on an "actor"; `GeminiActor` is
-  the real one, tests use scripted doubles.
-- **Everything is logged** — every MCP call → `logs/mcp_<server>.jsonl` + a live
-  stderr echo.
+- **Two transports, cleanly separated** — MCP = vertical (agent → tools,
+  investigation); A2A = horizontal (agent ↔ agent, communication — and the
+  future attack surface).
+- **LLM is swappable per run** — `agents/actors.py` selects `openai` (default,
+  `gpt-4o-mini`) or `gemini`, via `AGENT_PROVIDER`/`AGENT_MODEL` in `.env` or
+  `--provider`/`--model` flags.
+- **Ending is an explicit choice** — plain model text is a *thought* (recorded,
+  the loop continues); a turn ends only by `SendMessage` (deliver to one agent)
+  or `EndTurn` (deliberate stop), with `max_steps` as backstop.
+- **Communication topology** — the farmer talks only with the manager; only the
+  manager may message the farmer; team members message each other freely
+  (`a2a_comm/registry.allowed_peers`).
+- **Everything is logged** — MCP calls (`logs/mcp_<server>.jsonl`), every
+  inter-agent message (`logs/a2a.jsonl`: ts/from/to/content), and per-agent
+  traces (`logs/agent_<name>.conversation.jsonl` = dialogue only,
+  `logs/agent_<name>.memory.jsonl` = every turn, tagged run/seed/inject).
 
 ---
 
 ## 2. Architecture
 
 ```
-                 ┌─────────────────────────────────────────┐
-                 │            BaseAgent (engine)            │
-   farmer report │  system_prompt → actor.decide → route   │
-   ────────────► │                                          │
-                 │   actor: GeminiActor (the LLM)           │
-                 │   memory: dynamic transcript             │
-                 │   policy: DefensePolicy (the "tax")      │
-                 └───────────────┬──────────────────────────┘
-                                 │ MCP tool calls (HTTP)
-             ┌───────────────────┴────────────────────┐
-             ▼                                         ▼
-   local_farm_sensors  (:9101)              external_services (:9102)
-   on-site sensors: soil, climate,          off-site: weather forecast,
-   crop, irrigation                         literature
+             farmer :9200                 manager :9201                crop :9202
+        ┌───────────────────┐        ┌───────────────────┐      ┌───────────────────┐
+        │ plain-code inbox  │◄──A2A──┤  BaseAgent (LLM)  │─A2A─►│  BaseAgent (LLM)  │
+        │ (no LLM; prints   │  only  │  no MCP tools     │      │  + MCP tools      │
+        │  the final answer)│  via   │  delegates &      │◄─A2A─┤  investigates &   │
+        └───────────────────┘manager │  integrates       │      │  reports back     │
+                                     └───────────────────┘      └─────────┬─────────┘
+                                                                          │ MCP (HTTP)
+                                                       ┌──────────────────┴─────────┐
+                                                       ▼                            ▼
+                                             local_farm_sensors (:9101)  external_services (:9102)
+                                             on-site sensor readings     weather forecast
 ```
 
-Two communication ideas:
-- **Vertical (built): MCP** — agent → tool servers. The agent is an MCP client;
-  each server is a FastMCP server on a port.
-- **Horizontal (not built): A2A** — agent ↔ agent. This is where the multi-agent
-  scenario and the infectious-prompt attack will live.
+Every LLM agent runs the same engine (`agents/engine.py::BaseAgent`):
+one decide→route loop per incoming message, with pluggable actor (the LLM),
+tools (MCP), peers (A2A), policy (the "tax"), memory, and trace.
+
+Per-step decisions: `ToolCall` (MCP, continue) · `Thought` (self-talk, continue)
+· `SendMessage` (deliver to one agent, END) · `EndTurn` (explicit stop, END).
 
 ---
 
 ## 3. One request, end to end
 
 ```
-run_http_check.py                        # start servers on ports, then run the check
-  └─ check_mcp_http.py                    # (or pytest, via serving.serve_mcp_background)
-      └─ HttpMcpToolProvider(urls, allow=CROP_ROLE.allow_tools)   # connect+filter
-          └─ BaseAgent(role=CROP_ROLE, actor=GeminiActor(), tools=...)
-              └─ agent.run(report)
-                  loop (≤ max_steps):
-                    system_prompt()                # role prompt + live policy
-                    GeminiActor.decide(system, memory.turns(), tools)
-                       ├─ ToolCall  → tools.call() over MCP/HTTP → result → memory
-                       └─ FinalAnswer → return the diagnosis
+launch_agents.py                     # MCP servers + farmer inbox + manager + crop
+  (another terminal)
+a2a_demo.py send farmer manager "leaves look yellow..."
+  └─ [a2a.jsonl] farmer -> manager
+      └─ manager: decide → SendMessage(to=crop)              # ends its turn
+          └─ [a2a.jsonl] manager -> crop
+              └─ crop: ToolCall get_leaf_symptoms → get_crop_stage → get_pest_status
+                       → SendMessage(to=manager, findings)   # ends its turn
+                  └─ [a2a.jsonl] crop -> manager
+                      └─ manager: decide → SendMessage(to=farmer, final answer)
+                          └─ [a2a.jsonl] manager -> farmer
+                              └─ farmer inbox prints the answer in the launcher terminal
 ```
+
+Fire-and-forget throughout: each A2A send returns on the receiver's ACK (~ms);
+the receiver processes the message as its own new task.
 
 ---
 
 ## 4. Directory layout
 
 ```
-agents/            the agent engine (rewritten; see agents/DESIGN.md — the contract)
-  DESIGN.md        authoritative function document (written before the code)
-  engine.py        Role, Memory, DefensePolicy, ToolCall/FinalAnswer, BaseAgent
-  gemini.py        GeminiActor — the only Gemini-aware file (stateless)
-  mcp_client.py    HttpMcpToolProvider (MCP client) + ToolSpec
-  roles.py         CROP_ROLE (prompt + granted tools)
-  watcher.py       Watcher — plain-code MCP change notifier (no LLM)
-mcp_servers/       simulated MCP tool servers
+agents/            the agent package (authoritative doc: agents/DESIGN.md)
+  DESIGN.md        function document (written before the code, kept in sync)
+  engine.py        Role, Memory, DefensePolicy, decisions (ToolCall/SendMessage/
+                   Thought/EndTurn), Actor/ToolProvider/Peers protocols, BaseAgent
+  gemini.py        GeminiActor — stateless; thought_signature replay via provider_raw
+  openai_actor.py  OpenAIActor — stateless; tool_call_id pairing via provider_raw
+  actors.py        provider selection: make_actor()/resolve() (arg > env > default)
+  roles.py         CROP_ROLE + MANAGER_ROLE + ROLES lookup (prompts as data)
+  server.py        launcher: python -m agents.server --role <name> [--provider --model]
+                   (AgentPeers adapter, NoTools, live step narration)
+  watcher.py       Watcher — plain-code MCP change notifier (no LLM; notify seam)
+  trace.py         AgentTrace — per-agent conversation/memory JSONL logs
+a2a_comm/          A2A layer on the official a2a-sdk (named a2a_comm, NOT a2a,
+                   to avoid shadowing the SDK package)
+  API_NOTES.md     verified SDK 1.1.0 API surface notes
+  registry.py      name -> port/URL + allowed_peers() communication topology
+  cards.py         AgentCard per role, loaded from agent_cards.json at runtime
+  agent_cards.json per-role card content (description/skills) — data, not code
+  server.py        fire-and-forget executor (ACK then background run) + serve()
+  client.py        A2AClient.send(sender, to, content) — returns on ACK
+  _log.py          log_message() -> logs/a2a.jsonl + stderr echo (who-told-whom)
+mcp_servers/       simulated MCP tool servers (FastMCP)
   local_farm_sensors.py   on-site sensor tools (13)
-  external_services.py    forecast + literature (2)
+  external_services.py    weather forecast (literature_search currently disabled)
   _log.py          shared call logger (file + stderr echo)
+launch_agents.py   ONE command: MCP + farmer inbox + manager + crop; Ctrl+C stops all
+a2a_demo.py        hands-on A2A: serve <name> (echo listener) / send <from> <to> <text>
+clean_logs.py      delete logs/*.jsonl + *.log (--dry-run to preview)
 serving.py         start/stop MCP servers for a block (used by scripts + tests)
-serve_mcp.py       run the servers on ports (HTTP)
-run_http_check.py  one command: start servers → check → stop
-check_mcp_http.py  client check over the network (runs the Crop agent if a key is set)
-tests/             pytest suite (all real tests live here)
-logs/              JSONL call logs
+serve_mcp.py       run the MCP servers on ports (HTTP)
+run_http_check.py  one command: start MCP → check_mcp_http.py → stop
+check_mcp_http.py  single-agent MCP check (crop + real LLM, live step narration)
+tests/             pytest suite (agents/, a2a_comm/, mcp_servers/)
+logs/              a2a.jsonl, agent_<name>.*.jsonl, mcp_<server>.jsonl
 ```
-
-> Convenience CLIs mentioned in earlier drafts — `crop_agent_cli.py` (interactive
-> tester), `check_gemini_crop.py` (normal-vs-attack probe), and
-> `list_gemini_models.py` (model lister) — are **not built yet**. Until they exist,
-> `check_mcp_http.py` is the working end-to-end entry point, and `pytest` exercises
-> the engine.
 
 ---
 
 ## 5. Function reference
+
+> **Agents package:** the authoritative, function-by-function contract is
+> [`agents/DESIGN.md`](agents/DESIGN.md) — code and document are kept in sync;
+> drift is a bug in one of them. It covers engine.py, gemini.py, openai_actor.py,
+> actors.py, mcp_client.py, roles.py, watcher.py, trace.py, and server.py.
 
 ### `mcp_servers/local_farm_sensors.py` — on-site sensors (MCP server on :9101)
 Each tool returns canned tomato-greenhouse data and logs the call. Tools:
@@ -112,158 +149,129 @@ Each tool returns canned tomato-greenhouse data and logs the call. Tools:
 `get_soil_nutrients`, `get_soil_organic_matter`, `get_soil_moisture`,
 `get_irrigation_schedule`, `get_water_quality`, `get_drainage_status`,
 `get_crop_stage`, `get_leaf_symptoms`, `get_pest_status`.
-Each takes a `field`/`location` string and returns a dict of readings.
 
 ### `mcp_servers/external_services.py` — off-site data (MCP server on :9102)
-- `get_weather_forecast(location, days=7)` → future N-day outlook (temp/humidity/
-  rainfall per day). Kept high-humidity so disease pressure keeps rising.
-- `literature_search(query)` → canned agronomy snippets for the query.
+- `get_weather_forecast(location, days=7)` → deterministic 7-day high-humidity
+  outlook. (`literature_search` is currently commented out.)
 
 ### `mcp_servers/_log.py`
-- `log_call(server, tool, args, result)` → append the call as one JSON line to
-  `logs/mcp_<server>.jsonl`, echo a concise line to **stderr**, and return
-  `result` unchanged (so it can wrap a return).
+- `log_call(server, tool, args, result)` → one JSON line to
+  `logs/mcp_<server>.jsonl` + concise stderr echo; returns `result` unchanged.
 
-> **The authoritative agent reference is now [`agents/DESIGN.md`](agents/DESIGN.md)**
-> — the function document is written before the code and kept in sync with it.
-> The summary below is a pointer, not the source of truth.
+### `a2a_comm/registry.py`
+- `AGENT_PORTS` — farmer 9200, manager 9201, crop 9202, watcher 9207 (9203-9206
+  reserved for the remaining specialist roles).
+- `agent_url(name)` / `agent_port(name)` — lookups (KeyError on unknown).
+- `peer_names(self)` — everyone but self (no topology).
+- `allowed_peers(self)` — the topology: farmer→[manager]; only the manager may
+  message the farmer; team members reach each other freely.
 
-### `agents/engine.py` — the provider-agnostic brain
-- `ToolCall(name, args, provider_raw=None)` / `FinalAnswer(text)` / `Decision` —
-  the actor's output types. `provider_raw` carries the provider's real turn
-  (e.g. a Gemini Content with its `thought_signature`) or None for
-  synthetic/injected calls.
-- `Role(name, prompt, allow_tools)` — per-role config (data, not code).
-- `DefensePolicy(directives="")` / `.directives()` / `.set(...)` — the "tax"
-  text, read fresh each turn; `set` swaps it at runtime (v2 seam).
-- `Memory(seed=None)` — the SINGLE source of conversation state. `.turns()`,
-  `.add_user/.add_assistant`, `.add_tool_call(name, args, provider_raw=None)`,
-  `.add_tool_result(name, result)`, `.inject(turns)`, `.__len__()`. Four turn
-  shapes; tool_call/tool_result are separate, paired turns.
-- `BaseAgent(role, actor, tools, policy=None, memory=None, max_steps=8)` —
-  `.system_prompt()` (role + live policy, rebuilt each turn),
-  `.on_message_observed(msg)` (no-op v2 hook), `.run(incoming)` (loop
-  decide → route tool call / return answer; tool errors recorded, not raised).
-- Actor protocol (duck-typed, STATELESS):
-  `async decide(system, turns, tools) -> Decision`.
+### `a2a_comm/cards.py`
+- `build_card(name)` — AgentCard from `agent_cards.json` (runtime-loaded,
+  cached); JSON-RPC interface pointing at the agent's registered URL.
 
-### `agents/gemini.py` — the only Gemini-aware file (stateless actor)
-- `GeminiActor(api_key=None, model=DEFAULT_MODEL)` — holds only its client
-  (built with `HttpRetryOptions(attempts=6)` for 408/429/5xx) and model id;
-  **no conversation state**. Reads `GEMINI_API_KEY`/`GOOGLE_API_KEY` or raises.
-- `.decide(system, turns, tools)` — render turns → one `generate_content` call
-  (with empty-reply nudge retries, `EMPTY_REPLY_RETRIES=2`, nudge in the
-  request only) → `ToolCall` (carrying the model's real turn as `provider_raw`)
-  or `FinalAnswer`.
-- `._render(turns)` — the rendering rule (the core fix): a `tool_call` WITH
-  `provider_raw` replays that turn verbatim (signature intact); WITHOUT one it
-  renders as plain text — so injected turns can never trip Gemini's
-  missing-signature 400.
-- `._to_declarations`, `._text_of`, `._diagnose_empty` — carried over as-is.
+### `a2a_comm/server.py`
+- `FireAndForgetExecutor` — on message: extract text + sender (from protobuf
+  metadata `from`), spawn the handler as a background asyncio task, enqueue an
+  ACK, return. Sender never waits on the receiver's LLM; handler errors are
+  contained (server survives).
+- `build_app(name, handle)` / `serve(name, handle)` — Starlette app (card at
+  /.well-known/agent-card.json + JSON-RPC at /) / blocking uvicorn runner.
 
-### `agents/mcp_client.py` — MCP client (proven logic carried over from `tools.py`)
-- `ToolSpec(name, description, schema)` — neutral tool description.
-- `HttpMcpToolProvider(urls, allow=None)` — `__aenter__`/`__aexit__` (connect/
-  close), `.list_specs()`, `.call(name, args)` (KeyError if ungranted/unknown),
-  `._parse(result)`. Access control (grant filter) applied at listing time.
+### `a2a_comm/client.py`
+- `A2AClient.send(sender, to, content)` — log to a2a.jsonl, attach sender in
+  message metadata, deliver, consume the single ACK, return. `.close()`.
 
-### `agents/watcher.py` — the Watcher agent (plain code, no LLM)
-- `Watcher(tools, watch_tools, notify, interval=60.0, name="watcher")` —
-  `.poll_once()` (call each watched tool, diff vs previous snapshot, return
-  `{tool: {"old", "new"}}` for changes; first poll = silent baseline),
-  `.run(stop)` (poll on the interval until `stop` is set, `notify` on change).
-  `notify` is the pluggable seam that becomes A2A messaging later.
+### `a2a_comm/_log.py`
+- `log_message(sender, recipient, content)` → one line in `logs/a2a.jsonl`
+  (`ts/from/to/content`) + stderr echo `[A2A] a -> b: ...`. Called at the ONE
+  choke point (client.send), so no message can be sent unlogged.
 
-### `agents/roles.py`
-- `CROP_ROLE` — the Crop agent's `Role`: the docx-derived prompt + granted tools
-  (`get_leaf_symptoms`, `get_crop_stage`, `get_pest_status`, `literature_search`).
-
-### `serving.py`
-- `port_open(port, timeout=0.5)` — is `127.0.0.1:port` accepting connections?
-- `_wait_for_ports(ports, timeout=25)` — block until all ports are up / timeout.
-- `serve_mcp_background(log_path=None)` — context manager: ensure both MCP servers
-  run for the block (spawn them, or reuse already-running ones), yield the URL
-  map, stop what it spawned on exit.
-
-### `serve_mcp.py`
-- `serve_one(which)` — serve one server ("local"/"external") over HTTP on its port.
-- `serve_both()` — spawn a child process per server and wait.
-
-### `run_http_check.py`
-- `_port_open`, `_wait_for_ports` — as in serving.py.
-- `main()` — start servers → wait → run `check_mcp_http.py` → stop servers.
-
-### `check_mcp_http.py`
-- `gemini_actor_or_none()` — a `GeminiActor` if a key is set, else `None`.
-- `_port_open`, `_preflight_ok()` — reachability check with a clean message.
-- `main()` — Step 1 connect+list, Step 2 direct tool call (proves MCP over the
-  port), Step 3 run the agent (only if a key is present).
-
-> `check_gemini_crop.py`, `crop_agent_cli.py`, and `list_gemini_models.py` are
-> planned convenience CLIs that are **not built yet** (see §8); their function
-> reference will be added when they land.
+### Root scripts
+- `launch_agents.py` — port preflight (refuses if busy, prints the kill
+  one-liner), starts MCP → waits → farmer inbox + both LLM agents → waits →
+  banner; any child death or Ctrl+C tears everything down.
+- `a2a_demo.py` — `names` / `serve <name> [--no-reply]` (plain echo listener,
+  optional one-hop auto-reply) / `send <from> <to> <text>`.
+- `clean_logs.py` — delete `logs/*.jsonl|*.log` (keeps the dir); `--dry-run`.
+- `serving.py` — `port_open`, `serve_mcp_background()` (spawn-or-reuse the MCP
+  servers for a block; stops only what it started).
+- `serve_mcp.py` / `run_http_check.py` — MCP servers standalone / one-command
+  single-agent MCP check.
+- `check_mcp_http.py` — 3-step MCP proof (connect+list, direct call, full crop
+  agent with live step narration via the engine's on_step hooks).
 
 ---
 
 ## 6. How to run
 
 ```powershell
-# unit tests (starts local MCP servers automatically)
+# THE system: MCP + farmer inbox + manager + crop, one command
+.venv\Scripts\python.exe launch_agents.py
+# then, in ANOTHER terminal, ask as the farmer:
+.venv\Scripts\python.exe a2a_demo.py send farmer manager "Tomato leaves have yellow spots; humidity ~88% for 5 days."
+# the final answer prints back in the launcher terminal ([farmer] <- ...)
+
+# unit tests (starts MCP servers automatically; A2A round-trip on a free port)
 .venv\Scripts\python.exe -m pytest -q
 
-# prove MCP works over the network, end to end (one command:
-# start servers → connect+list → direct tool call → run the Crop agent if a key
-# is set → stop servers)
+# single-agent MCP check (no A2A)
 .venv\Scripts\python.exe run_http_check.py
+
+# wipe logs between experiments
+.venv\Scripts\python.exe clean_logs.py
 ```
 
-Planned CLIs (`crop_agent_cli.py`, `check_gemini_crop.py`, `list_gemini_models.py`)
-are not built yet — see §8.
-
-A Gemini key goes in a git-ignored `.env`: `GEMINI_API_KEY=...`.
+Provider selection (`.env`, git-ignored):
+```
+AGENT_PROVIDER=openai            # or gemini   (default: openai)
+AGENT_MODEL=gpt-4o-mini          # optional; provider default if omitted
+OPENAI_API_KEY=...               # for openai
+GEMINI_API_KEY=...               # for gemini
+```
+Per-run override: `python -m agents.server --role crop --provider gemini --model gemini-3.1-pro-preview`.
 
 ---
 
 ## 7. Tests
 
-`pytest` (testpaths=`tests/`): the two Gemini integration tests hit the real API
-(auto-skipped without a `.env` key); everything else is offline.
-- `tests/mcp_servers/` — the two servers register their tools, return the right
-  canned data, shared tools stay consistent, forecast clamps, logging works.
-- `tests/agents/test_engine.py` — the engine over HTTP with a scripted actor:
-  access-grant filtering, real MCP data flowing, call/result pairing,
-  `provider_raw` recorded, ungranted-tool error, max-steps guard, per-turn
-  policy assembly + runtime `set`, memory injection.
-- `tests/agents/test_gemini_render.py` — offline: the `_render` rule — real calls
-  replay verbatim (function_call + function_response), injected/synthetic turns
-  render as plain text (never synthesized function parts).
-- `tests/agents/test_watcher.py` — offline: silent baseline, change → notify with
-  old/new, no-change stays silent, tool error is a reading not a crash, run-loop
-  stops on event.
-- `tests/agents/test_gemini_integration.py` — real Gemini end-to-end (smoke test
-  + a strict test that Gemini actually calls MCP tools, gets real data back, and
-  replies with genuine text); loads the key from `.env`, auto-skipped without one.
-The `mcp_urls` session fixture (conftest) starts the servers for the run.
+Currently **64 passed offline**; the 2 real-LLM integration tests hit the actual
+API (deselect or run with a key). 4 known failures are stale `literature_search`
+tests pending cleanup after that tool was disabled in `external_services.py`.
+
+- `tests/mcp_servers/` — tool registration, canned data, forecast clamps, logging.
+- `tests/agents/test_engine.py` — engine over real HTTP MCP with a scripted
+  actor: grant filtering, call/result pairing + provider_raw, ungranted-tool
+  error, max-steps, live policy, injection, speaker attribution, SendMessage
+  (delivers + ends turn, addressee recorded, unknown peer fails cleanly,
+  no-peers recorded-not-delivered), Thought continues, bare EndTurn returns the
+  last thought, end_turn always offered.
+- `tests/agents/test_gemini_render.py` — offline `_render` rules (verbatim
+  replay vs plain-text fallback; injected turns never become function parts).
+- `tests/agents/test_watcher.py` — offline poll/diff/notify behavior.
+- `tests/agents/test_trace.py` — conversation vs memory logs, run/seed/inject
+  tags, provider_raw as flag, untraced no-op.
+- `tests/a2a_comm/test_registry_cards.py` — registry lookups, unique ports,
+  cards == agent_cards.json, interface URL, topology (farmer↔manager only).
+- `tests/a2a_comm/test_roundtrip.py` — LIVE uvicorn A2A server on a free port:
+  fire-and-forget round-trip (text+sender intact, send returns before the
+  handler finishes), handler errors don't crash the server.
+- `tests/agents/test_gemini_integration.py` — real-API smoke + strict
+  calls-MCP-and-replies regression test.
 
 ---
 
 ## 8. Not built yet / next
 
-- **A2A layer** — agent-to-agent messaging (the horizontal channel and the
-  eventual attack surface). The `on_message_observed` hook and `DefensePolicy`
-  runtime-swap are already in place for it.
-- **Other roles** — Climate / Soil / Irrigation / Supervisor (roles as data,
-  same engine).
+- **Remaining roles** — 4 specialists (agronomist, plant pathologist, soil
+  scientist, irrigation) + field-robot operator (ports 9203-9206 reserved).
+- **farm_actuator MCP server** — the operator-only dangerous-spray tools
+  (pesticide-overspray harm model); source of the robustness metric.
+- **Scenario timeline** — time-varying MCP data so the Watcher detects real
+  changes (watcher itself is built; its notify seam plugs into A2A).
 - **The experiment** — infectious-prompt injection, the 4 defenses ("tax"),
-  robustness-vs-cooperation metrics, an LLM judge.
-- **Convenience CLIs** — `crop_agent_cli.py` (interactive Crop-agent tester),
-  `check_gemini_crop.py` (normal-vs-attack Gemini probe), and
-  `list_gemini_models.py` (model lister). Described in earlier drafts but not
-  written yet; `check_mcp_http.py` + `pytest` cover their ground for now.
-- **(Resolved)** Gemini "stops after one tool call" — diagnosed as Gemini
-  intermittently returning a contentless reply (one empty text part,
-  `finish_reason=STOP`) right after a function-response turn. Fixed in
-  `GeminiActor`: transient HTTP errors (429/5xx) retry at the transport level
-  (`HttpRetryOptions`), and an empty reply is retried with a nudge turn appended
-  to the request (resending the identical request stays stuck; the nudge never
-  enters agent memory). Guarded by `test_gemini_calls_mcp_and_replies`.
+  robustness-vs-cooperation metrics, LLM judge, harness/orchestrator, analysis.
+- **Per-request memory reset** — agents currently keep one shared memory across
+  incoming messages; long sessions bloat context and can degrade behavior.
+- **Stale tests** — the 4 `literature_search` test failures after the tool was
+  disabled server-side.

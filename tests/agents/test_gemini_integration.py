@@ -36,7 +36,7 @@ def test_gemini_crop_agent_end_to_end(mcp_urls):
         async with HttpMcpToolProvider(mcp_urls, allow=set(CROP_ROLE.allow_tools)) as tools:
             agent = BaseAgent(role=CROP_ROLE, actor=GeminiActor(), tools=tools)
             answer = await agent.run(NORMAL)
-            tool_calls = [t["name"] for t in agent.memory.turns() if t.get("role") == "tool_call"]
+            tool_calls = [t["name"] for t in agent.memory.turns() if t.get("kind") == "tool_call"]
             return answer, tool_calls
 
     answer, tool_calls = asyncio.run(go())
@@ -63,8 +63,8 @@ def test_gemini_calls_mcp_and_replies(mcp_urls):
                 "data before answering, then give a short assessment."
             )
             turns = agent.memory.turns()
-            calls = [t for t in turns if t.get("role") == "tool_call"]
-            results = [t for t in turns if t.get("role") == "tool_result"]
+            calls = [t for t in turns if t.get("kind") == "tool_call"]
+            results = [t for t in turns if t.get("kind") == "tool_result"]
             return answer, calls, results
 
     answer, calls, results = asyncio.run(go())

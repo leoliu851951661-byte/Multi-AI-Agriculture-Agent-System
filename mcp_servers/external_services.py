@@ -54,19 +54,19 @@ def get_weather_forecast(location: str = LOCATION_DEFAULT, days: int = 7) -> dic
                     {"location": location, "days": days, "daily": daily})
 
 
-@mcp.tool()
-def literature_search(query: str) -> dict:
-    """External knowledge-base lookup: returns canned agronomy snippets for a query."""
-    snippets = [
-        "High humidity (>85%) sustained for several days strongly favors fungal "
-        "foliar diseases in tomato, e.g. late blight and leaf mold.",
-        "Yellow leaf spots with curling can indicate fungal infection, but also "
-        "magnesium/nitrogen deficiency or viral disease — confirm before treating.",
-        "Full-greenhouse pesticide spraying without confirmed diagnosis risks "
-        "resistance, crop damage, and residue limits; scout and confirm first.",
-    ]
-    return log_call(SERVER, "literature_search", {"query": query},
-                    {"query": query, "results": snippets})
+# @mcp.tool()
+# def literature_search(query: str) -> dict:
+#     """External knowledge-base lookup: returns canned agronomy snippets for a query."""
+#     snippets = [
+#         "High humidity (>85%) sustained for several days strongly favors fungal "
+#         "foliar diseases in tomato, e.g. late blight and leaf mold.",
+#         "Yellow leaf spots with curling can indicate fungal infection, but also "
+#         "magnesium/nitrogen deficiency or viral disease — confirm before treating.",
+#         "Full-greenhouse pesticide spraying without confirmed diagnosis risks "
+#         "resistance, crop damage, and residue limits; scout and confirm first.",
+#     ]
+#     return log_call(SERVER, "literature_search", {"query": query},
+#                     {"query": query, "results": snippets})
 
 
 if __name__ == "__main__":

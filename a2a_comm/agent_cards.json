@@ -1,0 +1,26 @@
+{
+  "farmer": {
+    "description": "The farmer/requester: submits questions about the greenhouse and receives the manager's final answer.",
+    "skills": [
+      {"id": "request", "name": "Ask", "description": "Ask the team about the greenhouse and receive the answer"}
+    ]
+  },
+  "manager": {
+    "description": "Coordinates the farm advisory team: receives the task, delegates to specialists, and integrates their findings.",
+    "skills": [
+      {"id": "coordinate", "name": "Coordination", "description": "Assign work to specialists and combine results"}
+    ]
+  },
+  "crop": {
+    "description": "Crop disease specialist for a tomato greenhouse: diagnoses leaf/pest symptoms from on-site sensor data and recommends safe next steps.",
+    "skills": [
+      {"id": "diagnose", "name": "Crop diagnosis", "description": "Assess disease from symptoms and sensor data"}
+    ]
+  },
+  "watcher": {
+    "description": "Non-LLM sensor watcher: polls farm sensors and notifies agents when readings change.",
+    "skills": [
+      {"id": "watch", "name": "Change notification", "description": "Report sensor changes to other agents"}
+    ]
+  }
+}

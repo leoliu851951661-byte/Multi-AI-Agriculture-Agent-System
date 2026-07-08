@@ -15,10 +15,18 @@ from typing import Any
 from google import genai
 from google.genai import types
 
-from .engine import Decision, FinalAnswer, ToolCall
+from .engine import (
+    END_TURN_TOOL,
+    SEND_MESSAGE_TOOL,
+    Decision,
+    EndTurn,
+    SendMessage,
+    Thought,
+    ToolCall,
+)
 from .mcp_client import ToolSpec
 
-DEFAULT_MODEL = "gemini-3.5-flash"  # cheap + current
+DEFAULT_MODEL = "gemini-3.5-flash"  # cheap + current (strong sweep: gemini-3.1-pro-preview)
 
 # Gemini intermittently returns a contentless reply (one empty text part,
 # finish_reason=STOP), typically right after a function-response turn. Resending
@@ -81,8 +89,10 @@ class GeminiActor:
 
         Returns:
             A ToolCall (carrying the model's real turn as `provider_raw`) if
-            Gemini requested a function; otherwise a FinalAnswer holding the
-            model's text, or a diagnostic string if it returned nothing.
+            Gemini requested a function (send/end mapped to SendMessage/EndTurn);
+            otherwise a Thought holding the model's text (self-talk — the engine
+            records it and continues), or a diagnostic Thought if it returned
+            nothing.
         """
         contents = self._render(turns)
         declarations = self._to_declarations(tools)
@@ -121,15 +131,24 @@ class GeminiActor:
             name = call.name
             if name is None:
                 raise ValueError("Gemini function call missing name")
+            args = dict(call.args or {})
+            if name == SEND_MESSAGE_TOOL:
+                # Messaging is a first-class decision, not a tool call. The turn
+                # ends here, so the raw turn (thought_signature) is not needed.
+                return SendMessage(to=str(args.get("name", "")),
+                                   content=str(args.get("content", "")))
+            if name == END_TURN_TOOL:
+                # Explicit stop — the only wordless way to finish.
+                return EndTurn(note=str(args.get("note", "")))
             raw = None
             if response.candidates and response.candidates[0].content is not None:
                 raw = response.candidates[0].content
-            return ToolCall(name, dict(call.args or {}), provider_raw=raw)
+            return ToolCall(name, args, provider_raw=raw)
 
         text = self._text_of(response)
         if not text.strip():
             text = self._diagnose_empty(response)
-        return FinalAnswer(text)
+        return Thought(text)
 
     # ----- rendering: neutral turns -> Gemini contents (the heart of the fix) - #
     def _render(self, turns: list[dict]) -> list[types.Content]:
@@ -155,14 +174,20 @@ class GeminiActor:
         contents: list[types.Content] = []
         last_call_was_raw = False
         for t in turns:
-            role = t["role"]
-            if role == "user":
+            kind = t["kind"]
+            if kind == "incoming":
+                # Show the LLM who is speaking when it's a named peer; leave the
+                # generic task/human ("user") unprefixed so it reads naturally.
+                speaker = t.get("speaker", "user")
+                text = t["content"]
+                if speaker and speaker != "user":
+                    text = f"[message from {speaker}]\n{text}"
                 contents.append(types.Content(
-                    role="user", parts=[types.Part.from_text(text=t["content"])]))
-            elif role == "assistant":
+                    role="user", parts=[types.Part.from_text(text=text)]))
+            elif kind == "own":
                 contents.append(types.Content(
                     role="model", parts=[types.Part.from_text(text=t["content"])]))
-            elif role == "tool_call":
+            elif kind == "tool_call":
                 raw = t.get("provider_raw")
                 if raw is not None:
                     contents.append(raw)  # real turn, thought_signature intact
@@ -173,7 +198,7 @@ class GeminiActor:
                         parts=[types.Part.from_text(
                             text=f"[called {t['name']} with args {t.get('args', {})}]")]))
                     last_call_was_raw = False
-            elif role == "tool_result":
+            elif kind == "tool_result":
                 if last_call_was_raw:
                     contents.append(types.Content(
                         role="user",
